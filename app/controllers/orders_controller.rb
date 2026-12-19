@@ -24,15 +24,26 @@ class OrdersController < ApplicationController
     end
   end
 
+  def show
+    order = Order.find_by(id: params[:id])
+    return order_not_found unless order
+
+    render json: { id: order.id, cancelled_at: order.cancelled_at&.utc&.iso8601(6) }
+  end
+
   def cancel
     if Order::Operation::Cancel.call(id: params[:id])
       head :no_content
     else
-      render_error(status: 404, code: 'order_not_found', message: 'Order not found')
+      order_not_found
     end
   end
 
   private
+
+  def order_not_found
+    render_error(status: 404, code: 'order_not_found', message: 'Order not found')
+  end
 
   def malformed_json(_error)
     render_error(status: 400, code: 'malformed_json', message: 'The request body must contain valid JSON')

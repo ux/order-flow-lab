@@ -6,6 +6,7 @@ Rails.application.routes.draw do
   get 'up' => 'rails/health#show', as: :rails_health_check
 
   post 'orders', to: 'orders#create'
+  get 'orders/:id', to: 'orders#show', id: %r{[^/]+}, format: false
   post 'orders/:id/cancel', to: 'orders#cancel'
 
   # Defines the root path route ("/")
