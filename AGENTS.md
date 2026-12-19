@@ -7,6 +7,11 @@
 - Prefer idiomatic Rails and existing framework mechanisms over custom infrastructure.
 - Question unnecessary requirements, defensive checks, and speculative edge cases.
 - Preserve correctness, transaction atomicity, and concurrency invariants.
+- Organize code around meaningful operations rather than implementation mechanics.
+- Make high-level execution flow readable without inspecting implementation details.
+- Prefer cohesive methods with explicit inputs and outputs over long procedural blocks.
+- Extract methods to establish meaningful responsibilities, not merely to wrap statements or reduce method length.
+- Keep resource lifetimes and side effects scoped to the operations that require them.
 - Prefer single quotes in Ruby unless double quotes are needed.
 
 ## Architecture
