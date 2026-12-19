@@ -66,8 +66,9 @@ does not enforce a raw-body byte limit.
 
 `POST /orders/:id/cancel` permanently cancels any existing order. No request
 body or idempotency key is required. First and repeated cancellations return
-HTTP 204 with no body; missing or malformed order IDs return HTTP 404.
-Repeated cancellation preserves the original `cancelled_at` timestamp.
+HTTP 200 with a JSON object containing the order `id` and the original
+persisted `cancelled_at` timestamp in UTC ISO 8601 format with six fractional
+digits. Missing or malformed order IDs return HTTP 404.
 Order items, price/name snapshots, and the original creation response remain
 unchanged, including when the creation request is replayed after cancellation.
 

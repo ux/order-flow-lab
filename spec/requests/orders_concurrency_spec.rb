@@ -76,7 +76,7 @@ RSpec.describe 'Order request concurrency', type: :request do
         Timeout.timeout(10) { start.pop }
         session = ActionDispatch::Integration::Session.new(Rails.application)
         session.post "/orders/#{id}/cancel"
-        { status: session.response.status, body: session.response.body }
+        { status: session.response.status, body: session.response.parsed_body }
       end
     rescue StandardError => error
       error
@@ -202,7 +202,7 @@ RSpec.describe 'Order request concurrency', type: :request do
     expect(request_results([worker]).first.fetch(:status)).to eq(201)
   end
 
-  it 'returns 204 for genuinely overlapping cancellations of the same order' do
+  it 'returns the same persisted timestamp for genuinely overlapping cancellations of the same order' do
     order = Order::Operation::Create.call(
       params: { document: order_body, idempotency_key: next_key }
     )[:order]
@@ -222,8 +222,9 @@ RSpec.describe 'Order request concurrency', type: :request do
 
     results = request_results(workers)
 
-    expect(results).to eq([{ status: 204, body: '' }, { status: 204, body: '' }])
     expect(order.reload.cancelled_at).to be_present
+    body = { 'id' => order.id, 'cancelled_at' => order.cancelled_at.utc.iso8601(6) }
+    expect(results).to eq([{ status: 200, body: body }, { status: 200, body: body }])
     expect(order.order_items.count).to eq(1)
   end
 
@@ -237,7 +238,7 @@ RSpec.describe 'Order request concurrency', type: :request do
     timestamps = nil
     ApplicationRecord.connection_pool.with_connection do |connection|
       connection.transaction do
-        expect(Order::Operation::Cancel.call(id: order.id)).to be(true)
+        Order::Operation::Cancel.call(id: order.id)
         timestamps = order.reload.attributes.slice('cancelled_at', 'updated_at')
         worker = start_cancellation(order.id, ready: ready, start: start)
         backend_id = Timeout.timeout(10) { ready.pop }
@@ -246,7 +247,8 @@ RSpec.describe 'Order request concurrency', type: :request do
       end
     end
 
-    expect(request_results([worker])).to eq([{ status: 204, body: '' }])
+    body = { 'id' => order.id, 'cancelled_at' => timestamps.fetch('cancelled_at').utc.iso8601(6) }
+    expect(request_results([worker])).to eq([{ status: 200, body: body }])
     expect(order.reload.attributes.slice('cancelled_at', 'updated_at')).to eq(timestamps)
   end
 end

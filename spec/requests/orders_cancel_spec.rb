@@ -17,14 +17,14 @@ RSpec.describe 'POST /orders/:id/cancel', type: :request do
 
     post "/orders/#{order.id}/cancel"
 
-    expect(response).to have_http_status(:no_content)
-    expect(response.body).to be_empty
+    expect(response).to have_http_status(:ok)
     expect(order.reload.cancelled_at).to be_present
+    expect(response.parsed_body).to eq('id' => order.id, 'cancelled_at' => order.cancelled_at.utc.iso8601(6))
     expect(order.attributes.except('cancelled_at', 'updated_at')).to eq(original)
     expect(order.order_items.reload.map(&:attributes)).to eq(items)
   end
 
-  it 'returns 204 on repeat without changing the first cancellation timestamp or updated_at' do
+  it 'returns the original cancellation timestamp on repeat without changing either timestamp' do
     post "/orders/#{order.id}/cancel"
     timestamps = order.reload.attributes.slice('cancelled_at', 'updated_at')
 
@@ -32,8 +32,8 @@ RSpec.describe 'POST /orders/:id/cancel', type: :request do
       post "/orders/#{order.id}/cancel"
     end
 
-    expect(response).to have_http_status(:no_content)
-    expect(response.body).to be_empty
+    expect(response).to have_http_status(:ok)
+    expect(response.parsed_body).to eq('id' => order.id, 'cancelled_at' => timestamps.fetch('cancelled_at').utc.iso8601(6))
     expect(order.reload.attributes.slice('cancelled_at', 'updated_at')).to eq(timestamps)
   end
 

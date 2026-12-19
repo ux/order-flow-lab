@@ -28,18 +28,21 @@ class OrdersController < ApplicationController
     order = Order.find_by(id: params[:id])
     return order_not_found unless order
 
-    render json: { id: order.id, cancelled_at: order.cancelled_at&.utc&.iso8601(6) }
+    render_order(order)
   end
 
   def cancel
-    if Order::Operation::Cancel.call(id: params[:id])
-      head :no_content
-    else
-      order_not_found
-    end
+    order = Order::Operation::Cancel.call(id: params[:id])
+    return order_not_found unless order
+
+    render_order(order)
   end
 
   private
+
+  def render_order(order)
+    render json: { id: order.id, cancelled_at: order.cancelled_at&.utc&.iso8601(6) }
+  end
 
   def order_not_found
     render_error(status: 404, code: 'order_not_found', message: 'Order not found')
