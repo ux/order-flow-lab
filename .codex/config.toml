@@ -1,0 +1,30 @@
+#approval_policy = "on-request"
+#sandbox_mode = "workspace-write"
+
+#[sandbox_workspace_write]
+#network_access = true
+#writable_roots = [
+#    "../../order-flow-artifacts"
+#]
+
+approval_policy = "on-request"
+default_permissions = "orderflow"
+
+[permissions.orderflow]
+extends = ":workspace"
+
+[permissions.orderflow.workspace_roots]
+"../order-flow-artifacts" = true
+
+[permissions.orderflow.network]
+enabled = true
+
+[permissions.safe-review]
+description = "Restricted static code review"
+
+[permissions.safe-review.filesystem]
+":minimal" = "read"
+":workspace_roots" = "read"
+
+[permissions.safe-review.network]
+enabled = false

@@ -1,0 +1,20 @@
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  max_connections: <%= ENV.fetch('RAILS_MAX_THREADS', 5) %>
+
+development: &local
+  <<: *default
+  host: <%= ENV.fetch('POSTGRES_HOST', '127.0.0.1') %>
+  port: <%= ENV.fetch('POSTGRES_PORT', 5432) %>
+  username: <%= ENV.fetch('POSTGRES_USER', 'order_flow_lab') %>
+  password: <%= ENV.fetch('POSTGRES_PASSWORD', 'order_flow_lab') %>
+  database: order_flow_lab_development
+
+test:
+  <<: *local
+  database: order_flow_lab_test
+
+production:
+  <<: *default
+  url: <%= ENV['DATABASE_URL'] %>
