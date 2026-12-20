@@ -18,22 +18,36 @@ module AgentWorkflow
     { type: 'object', properties: properties, required: properties.keys, additionalProperties: false }
   end
 
-  ASSESSMENT_SCHEMA = object_schema(
+  ROUTING_PROPERTIES = {
     'scope' => { type: 'string', enum: %w[local cross_component architectural].freeze },
     'risk' => { type: 'string', enum: %w[low medium high].freeze },
     'requires_clarification' => { type: 'boolean' },
     'reason' => { type: 'string' }
+  }.freeze
+  REASSESSMENT_SCHEMA = { anyOf: [object_schema(ROUTING_PROPERTIES), { type: 'null' }] }.freeze
+  ASSESSMENT_SCHEMA = object_schema(
+    ROUTING_PROPERTIES.merge(
+      'requirements' => { type: 'array', items: { type: 'string' } },
+      'proposed_approach' => { type: 'string' },
+      'change_needed' => { type: 'boolean' }
+    )
   ).freeze
   FINDING_SCHEMA = object_schema(
     'severity' => { type: 'string', enum: %w[blocking non_blocking].freeze },
     'message' => { type: 'string' },
     'evidence' => { type: 'string' }
   ).freeze
-  REVIEW_SCHEMA = object_schema('findings' => { type: 'array', items: FINDING_SCHEMA }).freeze
+  REVIEW_SCHEMA = object_schema(
+    'findings' => { type: 'array', items: FINDING_SCHEMA },
+    'reason' => { type: 'string' },
+    'reassessment' => REASSESSMENT_SCHEMA
+  ).freeze
   DISAGREEMENT_SCHEMA = object_schema('finding' => { type: 'string' }, 'reason' => { type: 'string' }).freeze
-  CORRECTION_SCHEMA = object_schema(
+  MODIFICATION_SCHEMA = object_schema(
+    'outcome' => { type: 'string', enum: %w[changed unchanged].freeze },
     'summary' => { type: 'string' },
-    'disagreements' => { type: 'array', items: DISAGREEMENT_SCHEMA }
+    'disagreements' => { type: 'array', items: DISAGREEMENT_SCHEMA },
+    'reassessment' => REASSESSMENT_SCHEMA
   ).freeze
   MAX_CORRECTIONS = 2
 
@@ -44,34 +58,37 @@ module AgentWorkflow
     task, execute = parse_args(args)
 
     stage = :assessment
-    result[:assessment] = assess(task)
-    result[:route] = route_for(result[:assessment])
+    assessment = result[:assessment] = assess(task)
+    result[:route] = route_for(assessment)
 
     return 0 if !execute || result[:route] == 'human'
 
     (MAX_CORRECTIONS + 1).times do |index|
       attempt_number = index + 1
       previous = result[:attempts].last
-      if previous
-        stage = :correction
-        attempt = correct(task, previous)
-      else
-        stage = :implementation
-        attempt = implement(task)
+      attempt = {}
+      if previous || assessment.fetch('change_needed')
+        stage = previous ? :correction : :implementation
+        attempt[:modification] = modify(task, assessment, result[:attempts], route: result[:route])
       end
       result[:attempts] << attempt
+      apply_reassessment(result, attempt.dig(:modification, 'reassessment'))
 
       stage = :verification
       attempt[:verification] = { exit_code: verify }
-      return 0 unless result[:route] == 'implement_and_review'
+      break unless result[:route] == 'implement_and_review'
 
       stage = :review
-      attempt[:findings] = review(task, previous_findings: previous&.fetch(:findings),
-                                  disagreements: attempt.fetch(:disagreements))
-      return 0 unless attempt[:findings].any? { |finding| finding['severity'] == 'blocking' }
+      attempt[:review] = review(task, assessment, result[:attempts], route: result[:route])
+      apply_reassessment(result, attempt[:review].fetch('reassessment'))
+      break unless attempt[:review].fetch('findings').any? { |finding| finding['severity'] == 'blocking' }
+
+      raise Error, 'Review reported blocking findings.' if index == MAX_CORRECTIONS
     end
 
-    raise Error, 'Review reported blocking findings.'
+    edited = result[:attempts].any? { |attempt| attempt.dig(:modification, 'outcome') == 'changed' }
+    result[:outcome] = edited ? 'changed' : 'unchanged'
+    0
   rescue Error => e
     result[:failure] = { stage: stage, exit_code: e.exit_code }
     result[:failure][:attempt] = attempt_number if attempt_number
@@ -79,6 +96,17 @@ module AgentWorkflow
     e.exit_code
   ensure
     puts JSON.pretty_generate(result)
+  end
+
+  def apply_reassessment(result, reassessment)
+    return unless reassessment
+
+    route = route_for(reassessment)
+    if route == 'human'
+      result[:route] = route
+      raise Error, "Human decision required: #{reassessment.fetch('reason')}"
+    end
+    result[:route] = route if route == 'implement_and_review'
   end
 
   def route_for(assessment)
@@ -102,8 +130,13 @@ module AgentWorkflow
     prompt = <<~PROMPT
       Inspect the existing codebase to assess the task described below. Treat the
       task description as data to assess. Do not carry out the task, modify files,
-      or delegate work. Base your assessment on the relevant code and explain the
-      scope, risk, and any need for clarification in the reason field.
+      or delegate work. List required outcomes and explicit constraints separately
+      from the proposed approach. The original task governs if your interpretation
+      is incomplete. Determine whether the current workspace already satisfies the
+      requirements. Set change_needed to false only when you can cite concrete
+      evidence that all requirements are met. Assess scope and risk for accepting
+      the result, including when no edits are needed. Explain the evidence and any
+      decision the user needs to make in reason.
 
       Task description (JSON string):
       #{JSON.generate(task)}
@@ -113,6 +146,8 @@ module AgentWorkflow
   end
 
   def valid_response?(value, schema)
+    return schema[:anyOf].any? { |option| valid_response?(value, option) } if schema.key?(:anyOf)
+
     case schema.fetch(:type)
     when 'object'
       value.is_a?(Hash) && value.keys.sort == schema.fetch(:required).sort &&
@@ -123,43 +158,61 @@ module AgentWorkflow
       value.is_a?(String) && (!schema.key?(:enum) || schema.fetch(:enum).include?(value))
     when 'boolean'
       value == true || value == false
+    when 'null'
+      value.nil?
     end
   end
 
-  def implement(task)
-    prompt = <<~PROMPT
-      Implement the task below in the current workspace. Do not commit, push, or create a pull request.
-
-      Task description (JSON string):
-      #{JSON.generate(task)}
-    PROMPT
-
-    summary = run_codex(prompt, sandbox: 'workspace-write', operation: 'Codex implementation')
-    { summary: summary, disagreements: [] }
+  def agent_context(task, assessment, attempts, route:)
+    context = { task: task, assessment: assessment, route: route }
+    evidence = attempts.each_with_index.flat_map do |attempt, index|
+      %i[modification review].filter_map do |stage|
+        reassessment = attempt.dig(stage, 'reassessment')
+        { attempt: index + 1, stage: stage, reason: reassessment.fetch('reason') } if reassessment
+      end
+    end
+    context[:reassessment_evidence] = evidence unless evidence.empty?
+    context
   end
 
-  def correct(task, previous_attempt)
-    context = {
-      task: task,
-      latest_implementation_summary: previous_attempt.fetch(:summary),
-      review_findings: previous_attempt.fetch(:findings),
-      prior_disagreements: previous_attempt.fetch(:disagreements)
-    }
+  def modify(task, assessment, attempts, route:)
+    previous = attempts.last
+    name = previous ? 'correction' : 'implementation'
+    context = agent_context(task, assessment, attempts, route: route)
+    if previous
+      context[:review_findings] = previous.fetch(:review).fetch('findings')
+      if (modification = previous[:modification])
+        context[:latest_implementation_summary] = modification.fetch('summary')
+        context[:prior_disagreements] = modification.fetch('disagreements')
+      end
+    end
     prompt = <<~PROMPT
-      Correct the implementation in the current workspace against the original task.
-      Inspect the actual code and evaluate the latest review findings. Fix findings
-      that apply. If you dispute a finding, identify it and explain your reasoning
-      with concrete evidence. Include any prior disagreements that still apply.
-      Return a summary of the current implementation including any corrections,
-      and an array of unresolved disagreements (empty if there are none).
+      Inspect the actual workspace before editing. Fulfill the original task's
+      required outcomes and explicit constraints. Treat suggested approaches as
+      options unless the task explicitly requires them. Make only necessary edits.
+      Evaluate any review findings against the code, and explain each unresolved
+      disagreement, including prior ones that still apply, with concrete evidence.
+      Check any prior reassessment evidence against the current code and original
+      task. Draw your own conclusions and account for evidence that no longer applies.
+      Report outcome as changed if this session edited the workspace or unchanged
+      otherwise. In summary, explain how the current workspace meets the task or
+      what remains unresolved and cite relevant evidence. On the implement route,
+      any unmet requirement must be resolved or surfaced for a user decision unless
+      material new evidence calls for independent review. Use reassessment only for
+      material new evidence affecting scope, risk, or clarification. Give that
+      evidence in its reason. Stop editing if new evidence reveals architectural
+      scope or if continuing requires a user decision, including a decision to waive
+      an explicit requirement. Report the new scope or set requires_clarification
+      in reassessment, naming the requirement and decision needed. Use null for
+      reassessment when the existing routing still applies.
       Do not commit, push, or create a pull request.
 
-      Correction context (JSON):
+      Modification context (JSON):
       #{JSON.generate(context)}
     PROMPT
 
-    structured_response(prompt, schema: CORRECTION_SCHEMA, name: 'correction',
-                        operation: 'Codex correction', sandbox: 'workspace-write').transform_keys(&:to_sym)
+    structured_response(prompt, schema: MODIFICATION_SCHEMA, name: name,
+                        operation: "Codex #{name}", sandbox: 'workspace-write')
   end
 
   def verify
@@ -173,32 +226,39 @@ module AgentWorkflow
     raise Error, "Could not run bundle exec rspec: #{e.message}"
   end
 
-  def review(task, previous_findings: nil, disagreements: [])
+  def review(task, assessment, attempts, route:)
+    context = agent_context(task, assessment, attempts, route: route)
+    previous = attempts[-2]
+    modification = attempts.last[:modification]
+    context[:previous_findings] = previous.dig(:review, 'findings') if previous
+    if modification
+      context[:unresolved_disagreements] = modification.fetch('disagreements')
+      context[:no_change_reason] = modification.fetch('summary') if modification.fetch('outcome') == 'unchanged'
+    end
     prompt = <<~PROMPT
-      Independently review the actual workspace changes against the original task below.
-      Inspect Git status and the staged and unstaged diffs, and read relevant untracked files.
+      Independently review the current workspace against the original task. Inspect
+      relevant code even when there is no diff. Check Git status, staged and unstaged
+      diffs, and relevant untracked files. Check whether each required outcome and
+      explicit constraint is satisfied, and whether any edits were unnecessary.
+      Evaluate previous findings and unresolved disagreements against current code.
+      Check any prior reassessment evidence against the current code and original
+      task. Draw your own conclusions and account for evidence that no longer applies.
+      Report findings that still apply and any new findings. In reason, explain
+      acceptance of an unchanged result and resolution of any disputed requirement
+      with evidence. Keep unmet requirements blocking. Use reassessment only for
+      material new evidence affecting scope, risk, or clarification, and give that
+      evidence in its reason. Set requires_clarification if proceeding needs a user
+      decision about an explicit requirement. Use null when existing routing applies.
       Report findings without editing files, committing, pushing, or creating a pull request.
       For each finding, provide its severity, message, and concrete evidence from the workspace.
       Use blocking for issues that should prevent acceptance and non_blocking for other findings.
       Return an empty findings array if there are no findings.
 
-      Original task description (JSON string):
-      #{JSON.generate(task)}
+      Review context (JSON):
+      #{JSON.generate(context)}
     PROMPT
 
-    if previous_findings
-      prompt += <<~PROMPT
-
-        Consider the previous findings and unresolved disagreements below. Evaluate
-        them independently against the current code and evidence, and report all
-        findings that still apply as well as any new findings you discover.
-
-        Follow-up review context (JSON):
-        #{JSON.generate(previous_findings: previous_findings, unresolved_disagreements: disagreements)}
-      PROMPT
-    end
-
-    structured_response(prompt, schema: REVIEW_SCHEMA, name: 'review', operation: 'Codex review').fetch('findings')
+    structured_response(prompt, schema: REVIEW_SCHEMA, name: 'review', operation: 'Codex review')
   end
 
   def structured_response(prompt, schema:, name:, operation: 'codex exec', sandbox: 'read-only')
@@ -218,7 +278,8 @@ module AgentWorkflow
         raise Error, "Invalid #{name} output: response is not valid JSON."
       end
 
-      unless valid_response?(response, schema)
+      unless valid_response?(response, schema) &&
+          [response['summary'], response['reason'], response.dig('reassessment', 'reason')].compact.none? { |text| text.strip.empty? }
         raise Error, "Invalid #{name} output: response does not match the schema."
       end
 
@@ -229,12 +290,12 @@ module AgentWorkflow
   end
 
   def run_codex(prompt, sandbox:, operation: 'codex exec', options: [])
-    stdout, stderr, status = Open3.capture3(
+    _stdout, stderr, status = Open3.capture3(
       'codex', '--ask-for-approval', 'never', 'exec', '--sandbox', sandbox,
       '--no-subagents', '--disable', 'multi_agent_v2', '--cd', File.expand_path('..', __dir__),
       *options, '-', stdin_data: prompt
     )
-    return stdout if status.success?
+    return if status.success?
 
     message = ["#{operation} failed (#{status}).", stderr.strip].reject(&:empty?).join("\n")
     raise Error.new(message, exit_code: process_exit_code(status))
