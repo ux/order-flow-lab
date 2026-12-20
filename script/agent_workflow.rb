@@ -30,9 +30,16 @@ module AgentWorkflow
     'evidence' => { type: 'string' }
   ).freeze
   REVIEW_SCHEMA = object_schema('findings' => { type: 'array', items: FINDING_SCHEMA }).freeze
+  DISAGREEMENT_SCHEMA = object_schema('finding' => { type: 'string' }, 'reason' => { type: 'string' }).freeze
+  CORRECTION_SCHEMA = object_schema(
+    'summary' => { type: 'string' },
+    'disagreements' => { type: 'array', items: DISAGREEMENT_SCHEMA }
+  ).freeze
+  MAX_CORRECTIONS = 2
 
   def main(args)
-    result = { assessment: nil, route: nil, stages: {} }
+    result = { assessment: nil, route: nil, attempts: [] }
+    attempt_number = nil
     stage = :arguments
     task, execute = parse_args(args)
 
@@ -42,20 +49,32 @@ module AgentWorkflow
 
     return 0 if !execute || result[:route] == 'human'
 
-    stage = :implementation
-    result[:stages][stage] = { summary: implement(task) }
-    stage = :verification
-    result[:stages][stage] = { exit_code: verify }
-    return 0 unless result[:route] == 'implement_and_review'
+    (MAX_CORRECTIONS + 1).times do |index|
+      attempt_number = index + 1
+      previous = result[:attempts].last
+      if previous
+        stage = :correction
+        attempt = correct(task, previous)
+      else
+        stage = :implementation
+        attempt = implement(task)
+      end
+      result[:attempts] << attempt
 
-    stage = :review
-    findings = review(task)
-    result[:stages][stage] = { findings: findings }
-    raise Error, 'Review reported blocking findings.' if findings.any? { |finding| finding['severity'] == 'blocking' }
+      stage = :verification
+      attempt[:verification] = { exit_code: verify }
+      return 0 unless result[:route] == 'implement_and_review'
 
-    0
+      stage = :review
+      attempt[:findings] = review(task, previous_findings: previous&.fetch(:findings),
+                                  disagreements: attempt.fetch(:disagreements))
+      return 0 unless attempt[:findings].any? { |finding| finding['severity'] == 'blocking' }
+    end
+
+    raise Error, 'Review reported blocking findings.'
   rescue Error => e
     result[:failure] = { stage: stage, exit_code: e.exit_code }
+    result[:failure][:attempt] = attempt_number if attempt_number
     $stderr.puts(e.message)
     e.exit_code
   ensure
@@ -90,25 +109,20 @@ module AgentWorkflow
       #{JSON.generate(task)}
     PROMPT
 
-    assessment = structured_response(prompt, schema: ASSESSMENT_SCHEMA, name: 'assessment')
-    unless valid_scalar_object?(assessment, ASSESSMENT_SCHEMA)
-      raise Error, 'Invalid assessment output: response does not match the schema.'
-    end
-
-    assessment
+    structured_response(prompt, schema: ASSESSMENT_SCHEMA, name: 'assessment')
   end
 
-  def valid_scalar_object?(value, schema)
-    return false unless value.is_a?(Hash) && value.keys.sort == schema.fetch(:required).sort
-
-    schema.fetch(:properties).all? do |key, property|
-      field = value.fetch(key)
-      case property.fetch(:type)
-      when 'string'
-        field.is_a?(String) && (!property.key?(:enum) || property.fetch(:enum).include?(field))
-      when 'boolean'
-        field == true || field == false
-      end
+  def valid_response?(value, schema)
+    case schema.fetch(:type)
+    when 'object'
+      value.is_a?(Hash) && value.keys.sort == schema.fetch(:required).sort &&
+        schema.fetch(:properties).all? { |key, property| valid_response?(value.fetch(key), property) }
+    when 'array'
+      value.is_a?(Array) && value.all? { |item| valid_response?(item, schema.fetch(:items)) }
+    when 'string'
+      value.is_a?(String) && (!schema.key?(:enum) || schema.fetch(:enum).include?(value))
+    when 'boolean'
+      value == true || value == false
     end
   end
 
@@ -120,7 +134,32 @@ module AgentWorkflow
       #{JSON.generate(task)}
     PROMPT
 
-    run_codex(prompt, sandbox: 'workspace-write', operation: 'Codex implementation')
+    summary = run_codex(prompt, sandbox: 'workspace-write', operation: 'Codex implementation')
+    { summary: summary, disagreements: [] }
+  end
+
+  def correct(task, previous_attempt)
+    context = {
+      task: task,
+      latest_implementation_summary: previous_attempt.fetch(:summary),
+      review_findings: previous_attempt.fetch(:findings),
+      prior_disagreements: previous_attempt.fetch(:disagreements)
+    }
+    prompt = <<~PROMPT
+      Correct the implementation in the current workspace against the original task.
+      Inspect the actual code and evaluate the latest review findings. Fix findings
+      that apply. If you dispute a finding, identify it and explain your reasoning
+      with concrete evidence. Include any prior disagreements that still apply.
+      Return a summary of the current implementation including any corrections,
+      and an array of unresolved disagreements (empty if there are none).
+      Do not commit, push, or create a pull request.
+
+      Correction context (JSON):
+      #{JSON.generate(context)}
+    PROMPT
+
+    structured_response(prompt, schema: CORRECTION_SCHEMA, name: 'correction',
+                        operation: 'Codex correction', sandbox: 'workspace-write').transform_keys(&:to_sym)
   end
 
   def verify
@@ -134,7 +173,7 @@ module AgentWorkflow
     raise Error, "Could not run bundle exec rspec: #{e.message}"
   end
 
-  def review(task)
+  def review(task, previous_findings: nil, disagreements: [])
     prompt = <<~PROMPT
       Independently review the actual workspace changes against the original task below.
       Inspect Git status and the staged and unstaged diffs, and read relevant untracked files.
@@ -147,31 +186,43 @@ module AgentWorkflow
       #{JSON.generate(task)}
     PROMPT
 
-    response = structured_response(prompt, schema: REVIEW_SCHEMA, name: 'review', operation: 'Codex review')
-    unless response.is_a?(Hash) && response.keys == ['findings'] && response['findings'].is_a?(Array) &&
-        response['findings'].all? { |finding| valid_scalar_object?(finding, FINDING_SCHEMA) }
-      raise Error, 'Invalid review output: response does not match the schema.'
+    if previous_findings
+      prompt += <<~PROMPT
+
+        Consider the previous findings and unresolved disagreements below. Evaluate
+        them independently against the current code and evidence, and report all
+        findings that still apply as well as any new findings you discover.
+
+        Follow-up review context (JSON):
+        #{JSON.generate(previous_findings: previous_findings, unresolved_disagreements: disagreements)}
+      PROMPT
     end
 
-    response['findings']
+    structured_response(prompt, schema: REVIEW_SCHEMA, name: 'review', operation: 'Codex review').fetch('findings')
   end
 
-  def structured_response(prompt, schema:, name:, operation: 'codex exec')
+  def structured_response(prompt, schema:, name:, operation: 'codex exec', sandbox: 'read-only')
     Dir.mktmpdir('agent-workflow') do |dir|
       schema_path = File.join(dir, 'schema.json')
       output_path = File.join(dir, "#{name}.json")
       File.write(schema_path, JSON.generate(schema))
 
-      run_codex(prompt, sandbox: 'read-only', operation: operation,
+      run_codex(prompt, sandbox: sandbox, operation: operation,
                 options: ['--output-schema', schema_path, '--output-last-message', output_path])
 
       begin
-        JSON.parse(File.read(output_path))
+        response = JSON.parse(File.read(output_path))
       rescue Errno::ENOENT
         raise Error, "Invalid #{name} output: #{operation} produced no final message."
       rescue JSON::ParserError
         raise Error, "Invalid #{name} output: response is not valid JSON."
       end
+
+      unless valid_response?(response, schema)
+        raise Error, "Invalid #{name} output: response does not match the schema."
+      end
+
+      response
     end
   rescue SystemCallError => e
     raise Error, "Could not read or write #{name} files: #{e.message}"

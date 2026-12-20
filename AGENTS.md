@@ -2,7 +2,11 @@
 
 ## Engineering principles
 
-- Prefer simple, readable designs and idiomatic Rails mechanisms. When extending existing code, revisit the design and remove redundant code, state, and abstractions.
+- Prefer simple, readable designs and idiomatic Rails mechanisms.
+  When extending existing code, reconsider the overall design,
+  unify conceptually equivalent behavior where it reduces complexity,
+  and eliminate redundant code, state, and abstractions rather than
+  accumulating special cases.
 - Eliminate unnecessary complexity rather than hiding it behind abstractions.
 - Preserve correctness, transaction atomicity, and concurrency invariants.
 - Question whether requirements, defensive checks, and support for speculative edge cases justify their complexity. Do not silently discard explicit requirements.
