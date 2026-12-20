@@ -2,7 +2,7 @@
 
 ## Engineering principles
 
-- Establish why a change is needed before deciding how to implement it.
+- Establish whether a change is needed and distinguish required outcomes from proposed implementations.
 - Prefer simple, readable designs and idiomatic Rails mechanisms.
   When extending existing code, reconsider the overall design,
   unify conceptually equivalent behavior where it reduces complexity,
