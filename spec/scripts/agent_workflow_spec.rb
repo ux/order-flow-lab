@@ -3,15 +3,18 @@ require_relative '../../script/agent_workflow'
 RSpec.describe AgentWorkflow do
   describe '.route_for' do
     [
-      ['cross_component', 'high', true, 'human'],
-      ['architectural', 'medium', false, 'human'],
-      ['local', 'medium', false, 'implement_and_review'],
-      ['local', 'high', false, 'implement_and_review'],
-      ['cross_component', 'low', false, 'implement_and_review'],
-      ['local', 'low', false, 'implement']
-    ].each do |scope, risk, clarification, route|
-      it "selects #{route} for #{scope} scope, #{risk} risk, and requires_clarification=#{clarification}" do
-        assessment = { 'scope' => scope, 'risk' => risk, 'requires_clarification' => clarification }
+      ['cross_component', 'high', true, true, 'human'],
+      ['local', 'low', true, false, 'human'],
+      ['architectural', 'medium', false, true, 'human'],
+      ['architectural', 'high', false, false, 'human'],
+      ['local', 'medium', false, true, 'implement_and_review'],
+      ['local', 'high', false, true, 'implement_and_review'],
+      ['cross_component', 'low', false, true, 'implement_and_review'],
+      ['local', 'low', false, true, 'implement']
+    ].each do |scope, risk, clarification, changes_required, route|
+      it "selects #{route} for #{scope} scope, #{risk} risk, clarification=#{clarification}, changes_required=#{changes_required}" do
+        assessment = { 'scope' => scope, 'risk' => risk, 'requires_clarification' => clarification,
+                       'changes_required' => changes_required }
 
         expect(described_class.route_for(assessment)).to eq(route)
       end
@@ -25,8 +28,12 @@ RSpec.describe AgentWorkflow do
     let(:arguments) { [task] }
     let(:risk) { 'medium' }
     let(:clarification) { false }
+    let(:changes_required) { true }
     let(:assessment) do
-      { 'scope' => 'local', 'risk' => risk, 'requires_clarification' => clarification, 'reason' => 'Test assessment' }
+      { 'scope' => 'local', 'risk' => risk, 'requires_clarification' => clarification,
+        'changes_required' => changes_required, 'required_outcomes' => ['Assessment outcome'],
+        'explicit_constraints' => ['Assessment constraint'], 'suggested_approaches' => ['Assessment suggestion'],
+        'reason' => 'Test assessment' }
     end
     let(:success) { instance_double(Process::Status, success?: true) }
     let(:failure) { instance_double(Process::Status, success?: false, exitstatus: 7, to_s: 'exit 7') }
@@ -56,7 +63,8 @@ RSpec.describe AgentWorkflow do
     end
 
     def expect_assessment(&block)
-      expect_structured_response(JSON.generate(assessment), prompt: include(JSON.generate(task)), &block)
+      expect_structured_response(JSON.generate(assessment),
+                                 prompt: include(JSON.generate(task), 'changes_required', 'explicit constraints'), &block)
     end
 
     it 'only reports the assessment and route by default' do
@@ -95,37 +103,48 @@ RSpec.describe AgentWorkflow do
 
     context 'with --execute' do
       let(:arguments) { ['--execute', task] }
-      let(:summary) { "Implementation summary\n" }
-      let(:implementation_attempt) { { summary: summary, disagreements: [] } }
+      let(:summary) { 'Implementation summary' }
+      let(:changes_made) { true }
+      let(:implementation_response) { { summary: summary, changes_made: changes_made } }
+      let(:implementation_attempt) { implementation_response.merge(disagreements: []) }
       let(:verified_attempt) { implementation_attempt.merge(verification: { exit_code: 0 }) }
       let(:non_blocking) do
         { 'severity' => 'non_blocking', 'message' => 'Clarify the name', 'evidence' => 'orders.rb:12' }
       end
 
-      def expect_implementation
-        expect_codex('workspace-write', prompt: include('Implement the task', JSON.generate(task)))
+      def independent_prompt(*instructions, excluding: [])
+        private_context = assessment.values_at('reason', 'required_outcomes', 'explicit_constraints', 'suggested_approaches').flatten
+        satisfy do |prompt|
+          instructions.all? { |instruction| prompt.include?(instruction) } &&
+            (private_context + excluding).none? { |entry| prompt.include?(entry) }
+        end
+      end
+
+      def expect_implementation(response = JSON.generate(implementation_response), process_status: success, &block)
+        prompt = independent_prompt('Independently inspect the current workspace', 'If the existing system', JSON.generate(task))
+        expect_structured_response(response, prompt: prompt, sandbox: 'workspace-write', process_status: process_status, &block)
       end
 
       def expect_verification
         expect(Open3).to receive(:capture3).with('bundle', 'exec', 'rspec', chdir: File.expand_path('../..', __dir__)).ordered
       end
 
-      def expect_review(response = nil, process_status: success, previous_findings: nil, disagreements: [], &block)
-        review_prompt = satisfy do |prompt|
-          prompt.include?('Independently review the actual workspace changes') &&
-            prompt.include?(JSON.generate(task)) && !prompt.include?('Implementation summary')
-        end
-        if previous_findings
-          context = { previous_findings: previous_findings, unresolved_disagreements: disagreements }
+      def expect_review(response = nil, process_status: success, history: [], disagreements: [], &block)
+        excluded = [summary]
+        excluded << 'Follow-up review context' if history.empty?
+        review_prompt = independent_prompt('Independently review the current system', 'no workspace changes',
+                                           'unnecessary changes', JSON.generate(task), excluding: excluded)
+        if history.any?
+          context = { review_history: history, unresolved_disagreements: disagreements }
           review_prompt = review_prompt.and(include(JSON.generate(context)))
         end
         expect_structured_response(response, prompt: review_prompt, process_status: process_status, &block)
       end
 
-      def expect_correction(response = nil, findings:, latest_summary: summary, prior_disagreements: [], process_status: success, &block)
-        context = { task: task, latest_implementation_summary: latest_summary, review_findings: findings,
-                    prior_disagreements: prior_disagreements }
-        expect_structured_response(response, prompt: include('Correct the implementation', JSON.generate(context)),
+      def expect_correction(response = nil, history:, latest_summary: summary, process_status: success, &block)
+        context = { task: task, latest_implementation_summary: latest_summary, review_history: history }
+        prompt = independent_prompt('Evaluate the current system', JSON.generate(context))
+        expect_structured_response(response, prompt: prompt,
                                    process_status: process_status, sandbox: 'workspace-write', &block)
       end
 
@@ -157,28 +176,81 @@ RSpec.describe AgentWorkflow do
         it 'runs implementation in a workspace-write session and verifies it' do
           assessment_dir = nil
           expect_assessment { |schema_path| assessment_dir = File.dirname(schema_path) }
-          expect_implementation.and_invoke(lambda do |*|
+          expect_implementation do
             expect(File).not_to exist(assessment_dir)
-            [summary, '', success]
-          end)
+          end
           expect_verification.and_return(["Specs passed\n", '', success])
 
           expect { expect(status).to eq(0) }.to output("Specs passed\n").to_stderr
             .and workflow_result('implement', attempts: [verified_attempt])
         end
+
+        context 'when implementation independently finds the task already satisfied' do
+          let(:changes_made) { false }
+
+          it 'verifies and reviews the current workspace' do
+            expect_assessment
+            expect_implementation
+            expect_verification.and_return(['', '', success])
+            expect_review(JSON.generate(findings: []))
+
+            expect { expect(status).to eq(0) }.to workflow_result('implement',
+              attempts: [verified_attempt.merge(findings: [])])
+          end
+        end
+      end
+
+      context 'when assessment finds that the existing system satisfies the task' do
+        let(:changes_required) { false }
+        let(:verified_no_op) { { changes_made: false, disagreements: [], verification: { exit_code: 0 } } }
+
+        before do
+          expect_assessment
+          expect_verification.and_return(['', '', success])
+        end
+
+        it 'skips implementation and verifies and reviews the existing system' do
+          expect_review(JSON.generate(findings: []))
+
+          expect { expect(status).to eq(0) }.to workflow_result('verify_and_review',
+            attempts: [verified_no_op.merge(findings: [])])
+        end
+
+        it 'corrects an unmet requirement found by independent review' do
+          finding = { severity: 'blocking', message: 'Task requires cancellations', evidence: 'orders.rb:12' }
+          expect_review(JSON.generate(findings: [finding]))
+          history = [{ findings: [finding], disagreements: [] }]
+          correction = { summary: 'Added cancellation', disagreements: [] }
+          expect_correction(JSON.generate(correction), history: history, latest_summary: nil)
+          expect_verification.and_return(['', '', success])
+          expect_review(JSON.generate(findings: []), history: history)
+
+          expect { expect(status).to eq(0) }.to workflow_result('verify_and_review', attempts: [
+            verified_no_op.merge(findings: [finding]),
+            correction.merge(verification: { exit_code: 0 }, findings: [])
+          ])
+        end
       end
 
       it 'stops before verification when implementation fails' do
         expect_assessment
-        expect_implementation.and_return(['', 'Implementation error', failure])
+        expect_implementation(nil, process_status: failure)
 
-        expect { expect(status).to eq(7) }.to output("Codex implementation failed (exit 7).\nImplementation error\n").to_stderr
+        expect { expect(status).to eq(7) }.to output("Codex implementation failed (exit 7).\n").to_stderr
           .and workflow_result('implement_and_review', failure: { stage: 'implementation', attempt: 1, exit_code: 7 })
+      end
+
+      it 'rejects an implementation response without a change decision' do
+        expect_assessment
+        expect_implementation(JSON.generate(summary: summary))
+
+        expect { expect(status).to eq(1) }.to output("Invalid implementation output: response does not match the schema.\n").to_stderr
+          .and workflow_result('implement_and_review', failure: { stage: 'implementation', attempt: 1, exit_code: 1 })
       end
 
       it 'reports failing specs and stops before review' do
         expect_assessment
-        expect_implementation.and_return([summary, '', success])
+        expect_implementation
         expect_verification.and_return(["1 example, 1 failure\n", "RSpec warning\n", failure])
 
         expect { expect(status).to eq(7) }.to output("1 example, 1 failure\nRSpec warning\nVerification failed (exit 7).\n").to_stderr
@@ -188,7 +260,7 @@ RSpec.describe AgentWorkflow do
 
       it 'stops before review if verification cannot start' do
         expect_assessment
-        expect_implementation.and_return([summary, '', success])
+        expect_implementation
         expect_verification.and_raise(Errno::ENOENT, 'bundle')
 
         expect { expect(status).to eq(1) }.to output(/Could not run bundle exec rspec/).to_stderr
@@ -199,7 +271,7 @@ RSpec.describe AgentWorkflow do
       context 'when implementation and verification succeed on the review route' do
         before do
           expect_assessment
-          expect_implementation.and_return([summary, '', success])
+          expect_implementation
           expect_verification.and_return(['', '', success])
         end
 
@@ -249,25 +321,26 @@ RSpec.describe AgentWorkflow do
 
         context 'when the initial review reports blocking findings' do
           let(:blocking) do
-            { 'severity' => 'blocking', 'message' => 'Order can be lost', 'evidence' => 'orders.rb:25' }
+            { 'severity' => 'blocking', 'message' => 'The new order lock is unnecessary', 'evidence' => 'orders.rb:25' }
           end
           let(:initial_findings) { [non_blocking, blocking] }
           let(:initial_attempt) { verified_attempt.merge(findings: initial_findings) }
+          let(:initial_history) { [{ findings: initial_findings, disagreements: [] }] }
           let(:first_correction) do
             { summary: 'The order write is transactional',
-              disagreements: [{ finding: blocking.fetch('message'), reason: 'The transaction rolls back the write.' }] }
+              disagreements: [{ finding: blocking.fetch('message'), reason: 'The lock prevents concurrent writes.' }] }
           end
 
           before { expect_review(JSON.generate(findings: initial_findings)) }
 
           it 'verifies and independently reviews a correction, then succeeds with only non-blocking findings' do
-            expect_correction(JSON.generate(first_correction), findings: initial_findings) do |schema_path|
+            expect_correction(JSON.generate(first_correction), history: initial_history) do |schema_path|
               schema = JSON.parse(File.read(schema_path))
               expect(schema.fetch('required')).to contain_exactly('summary', 'disagreements')
               expect(schema.dig('properties', 'disagreements', 'items', 'required')).to contain_exactly('finding', 'reason')
             end
             expect_verification.and_return(["Specs passed after correction\n", '', success])
-            expect_review(JSON.generate(findings: [non_blocking]), previous_findings: initial_findings,
+            expect_review(JSON.generate(findings: [non_blocking]), history: initial_history,
                           disagreements: first_correction.fetch(:disagreements))
 
             correction_attempt = first_correction.merge(verification: { exit_code: 0 }, findings: [non_blocking])
@@ -279,15 +352,18 @@ RSpec.describe AgentWorkflow do
             let(:new_blocker) do
               { 'severity' => 'blocking', 'message' => 'Cancellation can race', 'evidence' => 'orders.rb:31' }
             end
-            let(:follow_up_findings) { [blocking, new_blocker] }
+            let(:follow_up_findings) { [new_blocker] }
+            let(:follow_up_history) do
+              initial_history + [{ findings: follow_up_findings, disagreements: first_correction.fetch(:disagreements) }]
+            end
             let(:first_correction_attempt) do
               first_correction.merge(verification: { exit_code: 0 }, findings: follow_up_findings)
             end
 
             before do
-              expect_correction(JSON.generate(first_correction), findings: initial_findings)
+              expect_correction(JSON.generate(first_correction), history: initial_history)
               expect_verification.and_return(['', '', success])
-              expect_review(JSON.generate(findings: follow_up_findings), previous_findings: initial_findings,
+              expect_review(JSON.generate(findings: follow_up_findings), history: initial_history,
                             disagreements: first_correction.fetch(:disagreements))
             end
 
@@ -295,12 +371,11 @@ RSpec.describe AgentWorkflow do
               it(clears_blockers ? 'succeeds after the second correction clears the blockers' : 'fails after two corrections') do
                 second_correction = { summary: 'Cancellation now takes the order lock',
                                       disagreements: clears_blockers ? [] : first_correction.fetch(:disagreements) }
-                expect_correction(JSON.generate(second_correction), findings: follow_up_findings,
-                                  latest_summary: first_correction.fetch(:summary),
-                                  prior_disagreements: first_correction.fetch(:disagreements))
+                expect_correction(JSON.generate(second_correction), history: follow_up_history,
+                                  latest_summary: first_correction.fetch(:summary))
                 expect_verification.and_return(['', '', success])
                 final_findings = clears_blockers ? [] : [blocking]
-                expect_review(JSON.generate(findings: final_findings), previous_findings: follow_up_findings,
+                expect_review(JSON.generate(findings: final_findings), history: follow_up_history,
                               disagreements: second_correction.fetch(:disagreements))
 
                 second_correction_attempt = second_correction.merge(verification: { exit_code: 0 }, findings: final_findings)
@@ -314,8 +389,8 @@ RSpec.describe AgentWorkflow do
             end
 
             it 'stops on a correction process failure and retains the prior attempts' do
-              expect_correction(findings: follow_up_findings, latest_summary: first_correction.fetch(:summary),
-                                prior_disagreements: first_correction.fetch(:disagreements), process_status: failure)
+              expect_correction(history: follow_up_history, latest_summary: first_correction.fetch(:summary),
+                                process_status: failure)
 
               expect { expect(status).to eq(7) }.to output("Codex correction failed (exit 7).\n").to_stderr
                 .and workflow_result('implement_and_review', attempts: [initial_attempt, first_correction_attempt],
@@ -325,7 +400,7 @@ RSpec.describe AgentWorkflow do
 
           it 'stops on an invalid correction response before verifying again' do
             invalid_response = { summary: 'No changes', disagreements: [{ finding: 'Order can be lost' }] }
-            expect_correction(JSON.generate(invalid_response), findings: initial_findings)
+            expect_correction(JSON.generate(invalid_response), history: initial_history)
 
             expect { expect(status).to eq(1) }.to output("Invalid correction output: response does not match the schema.\n").to_stderr
               .and workflow_result('implement_and_review', attempts: [initial_attempt],
@@ -333,7 +408,7 @@ RSpec.describe AgentWorkflow do
           end
 
           it 'stops on a correction process failure even when another attempt is available' do
-            expect_correction(findings: initial_findings, process_status: failure)
+            expect_correction(history: initial_history, process_status: failure)
 
             expect { expect(status).to eq(7) }.to output("Codex correction failed (exit 7).\n").to_stderr
               .and workflow_result('implement_and_review', attempts: [initial_attempt],
@@ -341,7 +416,7 @@ RSpec.describe AgentWorkflow do
           end
 
           it 'stops when verification fails after a correction' do
-            expect_correction(JSON.generate(first_correction), findings: initial_findings)
+            expect_correction(JSON.generate(first_correction), history: initial_history)
             expect_verification.and_return(["Specs failed\n", '', failure])
 
             expect { expect(status).to eq(7) }.to output("Specs failed\nVerification failed (exit 7).\n").to_stderr
@@ -350,9 +425,9 @@ RSpec.describe AgentWorkflow do
           end
 
           it 'stops when a follow-up review response is invalid' do
-            expect_correction(JSON.generate(first_correction), findings: initial_findings)
+            expect_correction(JSON.generate(first_correction), history: initial_history)
             expect_verification.and_return(['', '', success])
-            expect_review('{', previous_findings: initial_findings, disagreements: first_correction.fetch(:disagreements))
+            expect_review('{', history: initial_history, disagreements: first_correction.fetch(:disagreements))
 
             correction_attempt = first_correction.merge(verification: { exit_code: 0 })
             expect { expect(status).to eq(1) }.to output("Invalid review output: response is not valid JSON.\n").to_stderr

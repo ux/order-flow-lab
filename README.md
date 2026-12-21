@@ -48,6 +48,41 @@ when the application boots. It does not check database availability.
 `bin/ci` prepares the databases and runs RSpec against an already-running
 PostgreSQL service.
 
+## Agent workflow
+
+Run the workflow from the repository with the Codex CLI available:
+
+```sh
+ruby script/agent_workflow.rb "Task description"
+ruby script/agent_workflow.rb --execute "Task description"
+```
+
+By default the workflow reports a read-only assessment and the initial route.
+The assessment lists required outcomes, explicit constraints, and suggested
+approaches separately. It cites workspace evidence for whether the current
+system already satisfies the task.
+
+With `--execute`, the workflow uses the following routes:
+
+| Route | Behavior |
+| --- | --- |
+| `human` | Stop after assessment when the task needs clarification or has architectural scope. |
+| `verify_and_review` | Skip implementation when the task appears satisfied. Run RSpec and independently review the current system. |
+| `implement` | Independently inspect a local, low-risk task and make only necessary changes. Run RSpec and request review if the implementation agent makes no changes. |
+| `implement_and_review` | Independently inspect and implement a cross-component or higher-risk task, run RSpec, and request review. |
+
+Implementation and review use fresh Codex sessions and receive the original task.
+The review session reads the existing code and the workspace changes, if any,
+and reports unnecessary changes, incorrect behavior, and unmet requirements.
+Each blocking review can trigger a correction in a fresh session, up to two
+corrections. Corrections use the original task and the review history, including
+findings, evidence, and disagreements. Each correction runs through verification
+and independent review again. A verification failure stops the workflow before
+review. Remaining blockers after the final correction produce a nonzero exit.
+
+The workflow writes its JSON report to stdout and test output and diagnostics to
+stderr. The report includes the assessment, initial route, and completed attempts.
+
 ## Order creation
 
 `POST /orders` uses standard Rails JSON parsing and parameter normalization.
