@@ -48,36 +48,6 @@ when the application boots. It does not check database availability.
 `bin/ci` prepares the databases and runs RSpec against an already-running
 PostgreSQL service.
 
-## Agent workflow
-
-```sh
-ruby script/agent_workflow.rb 'Task description'
-ruby script/agent_workflow.rb --execute 'Task description'
-```
-
-The default command reports a read-only assessment. Assessment identifies the
-required outcomes and explicit constraints, considers the proposed approach, and
-checks whether edits are needed. With `--execute`, local low-risk work runs
-verification only after any necessary implementation. Cross-component work or
-medium-to-high risk also gets an independent review. The same routes apply when
-the workspace already satisfies the task. Architectural decisions and requests
-that need clarification are deferred to the user.
-
-Each JSON attempt contains only the completed stages. When assessment establishes
-that no edits are needed, the attempt begins with verification and has no
-`modification` entry. A modification that ran can report `changed` or
-`unchanged` with supporting evidence. On success, the top-level `outcome` is
-`changed` if any modification reported edits during the run and `unchanged`
-otherwise. Assessment-only runs and failures omit the top-level outcome.
-
-Material new evidence from a modification or review can require independent
-review or a user decision. An initial human route reports the assessment and
-exits successfully. A user decision discovered during execution stops with exit
-code 1 and retains the completed stages and the reason. Review blockers within
-scope can trigger up to two corrections, each followed by verification and
-independent review. Process failures, invalid responses, and failed tests stop
-immediately. Reports go to stdout and diagnostics go to stderr.
-
 ## Order creation
 
 `POST /orders` uses standard Rails JSON parsing and parameter normalization.
